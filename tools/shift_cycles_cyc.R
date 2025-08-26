@@ -113,12 +113,12 @@ src <- "B:/Export/TROMBAT/series 4/modified_data/after_finalization_cycles"
 summary <- shift_cycles(src, use_col = "Cyc-Count", offset = 3, dry_run = TRUE)
 print(head(summary, 10))
 
-# 2) Actually write files (same settings)
-summary <- shift_cycles(src, use_col = "Cyc-Count", offset = 3, dry_run = FALSE)
-
-# 3) Use abs_cycle instead, subtract 1, and bump Cyc-Count as well to keep them in sync
-summary <- shift_cycles(src, use_col = "abs_cycle", offset = -1,
-                        dry_run = FALSE, also_bump_other = TRUE)
+# # 2) Actually write files (same settings)
+# summary <- shift_cycles(src, use_col = "Cyc-Count", offset = 3, dry_run = FALSE)
+# 
+# # 3) Use abs_cycle instead, subtract 1, and bump Cyc-Count as well to keep them in sync
+# summary <- shift_cycles(src, use_col = "abs_cycle", offset = -1,
+#                         dry_run = FALSE, also_bump_other = TRUE)
 
 # 4) Custom output folder and allow overwrite, was used to create modified data for S4 (cycles 4-6)
 summary <- shift_cycles(src, use_col = "Cyc-Count", offset = 3,
