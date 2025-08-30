@@ -24,7 +24,7 @@ parse_ids_from_filename <- function(path, fallback_series = NA_character_) {
 
 # FIXED: absolute cycle within *one segment* (between resets)
 # We track the current segment's max and reset it when a drop is seen.
-compute_abs_cycle_run <- function(cyc_count) {
+compute_abs_cycle <- function(cyc_count) {
   cyc <- suppressWarnings(as.integer(cyc_count))
   n <- length(cyc)
   if (!n) return(integer())
@@ -145,50 +145,46 @@ read_basytec_standard <- function(path) {
     )
   )
 }
+# keeps all cols
 
-# Read one file → tidy rows with run columns added
 process_raw_file <- function(path, series_name = NA_character_) {
   message("• Reading: ", path)
-  rb  <- read_basytec_standard(path)
-  raw <- rb$data
-  m   <- rb$meta
+  rs  <- read_basytec_standard(path)   # <- list(data, meta)
+  dat <- rs$data
+  met <- rs$meta
   ids <- parse_ids_from_filename(path, series_name)
   
-  raw %>%
+  dat <- dat %>%
+    # add derived + id columns, but DO NOT drop existing columns
     mutate(
       series        = ids$series,
       cell_id       = ids$cell_id,
-      command_raw   = command,
+      command_std   = toupper(trimws(command)),        # keep raw `command` intact
       mode          = derive_mode(command),
       cyc_count     = suppressWarnings(as.integer(cyc_count)),
-      abs_cycle_run = compute_abs_cycle_run(cyc_count),
-      
-      # run metadata
-      plan_id      = m$plan_id,
-      run_id       = m$run_id,
-      run_start_ts = m$run_start_ts,
-      run_end_ts   = m$run_end_ts,
-      test_name    = m$test_name,
-      testplan     = m$testplan,
-      channel      = m$channel,
-      operator_t   = m$operator_t,
-      operator_dc  = m$operator_dc
+      abs_cycle     = compute_abs_cycle(cyc_count),    # your local cycle
+      run_id        = met$run_id,
+      plan_id       = met$plan_id,
+      run_start_ts  = met$run_start_ts,
+      run_end_ts    = met$run_end_ts
     ) %>%
-    filter(mode != "pause", !is.na(timestamp)) %>%
-    # keep preserved Basytec counters + tidy cols
-    select(
-      series, cell_id, plan_id, run_id, run_start_ts, run_end_ts,
-      mode, abs_cycle_run, timestamp,
-      u_v, i_a, ah_cyc_charge_0, ah_cyc_discharge_0,
-      cyc_count, test_name, testplan, channel, operator_t, operator_dc
+    # drop only the rows you truly don't need; keep all columns
+    # filter(mode != "pause", !is.na(timestamp)) %>%
+    filter(!is.na(timestamp)) %>%
+    # just reorder for convenience; KEEP everything else
+    relocate(
+      series, cell_id, run_id, plan_id, abs_cycle, mode, timestamp,
+      .before = 1
     )
+  
+  dat
 }
 
 # After binding all runs, compute abs_cycle_global per (series, cell_id)
 add_abs_cycle_global <- function(df) {
   # max cycle per run
   run_max <- df %>%
-    summarise(max_run = max(abs_cycle_run, na.rm = TRUE),
+    summarise(max_run = max(abs_cycle, na.rm = TRUE),
               .by = c(series, cell_id, run_id, run_start_ts)) %>%
     arrange(series, cell_id, run_start_ts) %>%
     group_by(series, cell_id) %>%
@@ -198,11 +194,11 @@ add_abs_cycle_global <- function(df) {
   
   df %>%
     left_join(run_max, by = c("series","cell_id","run_id")) %>%
-    mutate(abs_cycle_global = abs_cycle_run + coalesce(offset_before, 0L)) %>%
+    mutate(abs_cycle_global = abs_cycle + coalesce(offset_before, 0L)) %>%
     select(-offset_before)
 }
 
-# Write Parquet under .../data/ with partitions including run_id + abs_cycle_run
+# Write Parquet under .../data/ with partitions including run_id + abs_cycle
 write_parquet_and_indices <- function(df, out_base) {
   fs::dir_create(out_base, recurse = TRUE)
   data_dir <- fs::path(out_base, "data")
@@ -212,7 +208,7 @@ write_parquet_and_indices <- function(df, out_base) {
     df,
     path         = data_dir,
     format       = "parquet",
-    partitioning = c("series","cell_id","run_id","mode","abs_cycle_run"),
+    partitioning = c("series","cell_id","run_id","mode","abs_cycle"),
     existing_data_behavior = "overwrite"
   )
   
@@ -220,7 +216,7 @@ write_parquet_and_indices <- function(df, out_base) {
   idx_runs <- df %>%
     summarise(
       n_rows    = dplyr::n(),
-      n_cycles  = dplyr::n_distinct(abs_cycle_run),
+      n_cycles  = dplyr::n_distinct(abs_cycle),
       t_min     = min(timestamp, na.rm = TRUE),
       t_max     = max(timestamp, na.rm = TRUE),
       has_chg   = any(mode == "charge"),
@@ -313,4 +309,9 @@ process_raw_folder(
   input_dir   = tbutils::get_env_dir("TROMBAT_RAW_DATA_SERIES4"),
   out_dir     = tbutils::get_env_dir("TROMBAT_DERIVED_DATA_SERIES4"),
   series_name = "4"
+)
+process_raw_folder(
+  input_dir   = tbutils::get_env_dir("TROMBAT_RAW_DATA_SERIES5"),
+  out_dir     = tbutils::get_env_dir("TROMBAT_DERIVED_DATA_SERIES5"),
+  series_name = "5"
 )
