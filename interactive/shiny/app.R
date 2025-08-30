@@ -9,6 +9,8 @@ suppressPackageStartupMessages({
 })
 
 source(here::here("interactive", "R", "utils.R"))
+source(here::here("interactive", "R", "arrow_loader.R"))
+source(here::here("interactive", "R", "mod_data_select.R"))
 
 # ── Per-series config (dir + volumes + Sep→TB) ────────────────────────────────
 series_cfg <- list(
@@ -75,20 +77,22 @@ ui <- fluidPage(
   titlePanel("TROMBAT Interactive (local)"),
   sidebarLayout(
     sidebarPanel(
-      # Multi-select series
-      pickerInput(
-        "series", "Series",
-        choices = names(series_cfg),
-        selected = names(series_cfg)[1],
-        multiple = TRUE,
-        options = list(`actions-box` = TRUE, `selectedTextFormat` = "count > 1", size = 8)
-      ),
-      actionButton("refresh", "Refresh data", class = "btn-primary"),
-      actionButton("clear_cache", "Clear cache", class = "btn-warning", style = "margin-left: 6px;"),
-      hr(),
-      # Cells + Cycles built dynamically from selected series
-      uiOutput("cell_ui"),
-      uiOutput("cycle_ui"),
+      # Mount the data selection module UI (Series picker, Refresh/Clear, dynamic Cell/Cycle pickers)
+      dataSelectUI("data_select"),
+    #   # Multi-select series
+    #   pickerInput(
+    #     "series", "Series",
+    #     choices = names(series_cfg),
+    #     selected = names(series_cfg)[1],
+    #     multiple = TRUE,
+    #     options = list(`actions-box` = TRUE, `selectedTextFormat` = "count > 1", size = 8)
+    #   ),
+    #   actionButton("refresh", "Refresh data", class = "btn-primary"),
+    #   actionButton("clear_cache", "Clear cache", class = "btn-warning", style = "margin-left: 6px;"),
+    #   hr(),
+    #   # Cells + Cycles built dynamically from selected series
+    #   uiOutput("cell_ui"),
+    #   uiOutput("cycle_ui"),
       
       # Per-tab controls
       conditionalPanel(
@@ -150,6 +154,8 @@ ui <- fluidPage(
 
 # ── Server ───────────────────────────────────────────────────────────────────
 server <- function(input, output, session){
+  # Initialize data selection module
+  data_sel <- dataSelectServer("data_select")
   
   # bump to force reloads when we clear cache
   cache_bump <- reactiveVal(0L)
@@ -222,144 +228,279 @@ server <- function(input, output, session){
   })
   
   # ── CE vs Cycle ─────────────────────────────────────────────────────────────
+  # output$p_ce <- renderPlotly({
+  #   d <- data_r()$ce %>%
+  #     mutate(cell_key = paste(series, label, sep = "||")) %>%
+  #     filter(cell_key %in% cells_sel(), cycle %in% cycles_sel())
+  #   req(nrow(d) > 0)
+  #   
+  #   p <- ggplot(d, aes(factor(cycle), CE, color = label, group = interaction(series, label))) +
+  #     geom_line() + geom_point() +
+  #     scale_color_manual(values = data_r()$cols) +
+  #     scale_y_continuous(labels = percent) +
+  #     labs(x = "Cycle", y = "CE", color = "Cell") +
+  #     theme_minimal()
+  #   
+  #   if (n_distinct(d$series) > 1) p <- p + facet_wrap(~ series, nrow = 1)
+  #   ggplotly(p, tooltip = c("series","label","cycle","y")) %>% toWebGL()
+  # })
   output$p_ce <- renderPlotly({
-    d <- data_r()$ce %>%
-      mutate(cell_key = paste(series, label, sep = "||")) %>%
-      filter(cell_key %in% cells_sel(), cycle %in% cycles_sel())
-    req(nrow(d) > 0)
-    
-    p <- ggplot(d, aes(factor(cycle), CE, color = label, group = interaction(series, label))) +
+    # Get CE summary for the selected Series/Cells/Cycles via Arrow
+    req(length(data_sel$cells_sel()) > 0, length(data_sel$cycles_sel()) > 0)
+    # Use ce_by_cycle helper (filters and returns a tibble)
+    d <- ce_by_cycle(series = data_sel$ce_data()$series %>% unique(),
+                     cells  = data_sel$cells_sel(),
+                     cycles = data_sel$cycles_sel())
+    validate(need(nrow(d) > 0, "No data for current selection."))
+    # Plot CE vs Cycle (percent on y-axis)
+    p <- ggplot(d, aes(x = factor(cycle), y = CE, color = label, group = interaction(series, label))) +
       geom_line() + geom_point() +
-      scale_color_manual(values = data_r()$cols) +
-      scale_y_continuous(labels = percent) +
+      scale_color_manual(values = data_sel$cols()) +
+      scale_y_continuous(labels = scales::percent) +
       labs(x = "Cycle", y = "CE", color = "Cell") +
       theme_minimal()
-    
-    if (n_distinct(d$series) > 1) p <- p + facet_wrap(~ series, nrow = 1)
+    if (dplyr::n_distinct(d$series) > 1) {
+      p <- p + facet_wrap(~ series, nrow = 1)
+    }
     ggplotly(p, tooltip = c("series","label","cycle","y")) %>% toWebGL()
   })
   
+  
   # ── Q vs Cycle ──────────────────────────────────────────────────────────────
+  # output$p_q <- renderPlotly({
+  #   req(data_r(), length(input$cells))
+  #   
+  #   qlong <- data_r()$ce %>%
+  #     mutate(cell_key = paste(series, label, sep = "||")) %>%
+  #     filter(cell_key %in% cells_sel(), cycle %in% cycles_sel()) %>%
+  #     pivot_longer(c(Q_charge, Q_discharge), names_to = "type", values_to = "Q") %>%
+  #     mutate(type = factor(type, c("Q_charge","Q_discharge"), c("Charge","Discharge")))
+  #   
+  #   mode_sel <- if (shiny::isTruthy(input$qc_mode)) input$qc_mode else "Both"
+  #   if (mode_sel != "Both") qlong <- dplyr::filter(qlong, type == mode_sel)
+  #   validate(need(nrow(qlong) > 0, "No data for current selection."))
+  #   
+  #   p <- ggplot(qlong, aes(x = factor(cycle), y = Q, color = label, linetype = type,
+  #                          group = interaction(series, label, type))) +
+  #     geom_line() + geom_point() +
+  #     scale_color_manual(values = data_r()$cols) +
+  #     scale_linetype_manual(values = c("Charge" = "solid", "Discharge" = "dashed"), drop = FALSE) +
+  #     labs(x = "Cycle", y = "Q [Ah]", color = "Cell", linetype = "Mode") +
+  #     theme_minimal()
+  #   
+  #   if (dplyr::n_distinct(qlong$series) > 1) p <- p + facet_wrap(~ series, nrow = 1)
+  #   ggplotly(p, tooltip = c("series","label","type","cycle","Q")) %>% toWebGL()
+  # })
   output$p_q <- renderPlotly({
-    req(data_r(), length(input$cells))
-    
-    qlong <- data_r()$ce %>%
-      mutate(cell_key = paste(series, label, sep = "||")) %>%
-      filter(cell_key %in% cells_sel(), cycle %in% cycles_sel()) %>%
-      pivot_longer(c(Q_charge, Q_discharge), names_to = "type", values_to = "Q") %>%
-      mutate(type = factor(type, c("Q_charge","Q_discharge"), c("Charge","Discharge")))
-    
-    mode_sel <- if (shiny::isTruthy(input$qc_mode)) input$qc_mode else "Both"
-    if (mode_sel != "Both") qlong <- dplyr::filter(qlong, type == mode_sel)
+    req(length(data_sel$cells_sel()) > 0)
+    # Get long format Q vs Cycle data (Charge/Discharge) for selection
+    qlong <- q_by_cycle(series = data_sel$ce_data()$series %>% unique(),
+                        cells  = data_sel$cells_sel(),
+                        cycles = data_sel$cycles_sel(),
+                        mode   = input$qc_mode %||% "Both")
     validate(need(nrow(qlong) > 0, "No data for current selection."))
-    
+    # Plot using solid/dashed lines for charge/discharge
     p <- ggplot(qlong, aes(x = factor(cycle), y = Q, color = label, linetype = type,
                            group = interaction(series, label, type))) +
       geom_line() + geom_point() +
-      scale_color_manual(values = data_r()$cols) +
+      scale_color_manual(values = data_sel$cols()) +
       scale_linetype_manual(values = c("Charge" = "solid", "Discharge" = "dashed"), drop = FALSE) +
       labs(x = "Cycle", y = "Q [Ah]", color = "Cell", linetype = "Mode") +
       theme_minimal()
-    
-    if (dplyr::n_distinct(qlong$series) > 1) p <- p + facet_wrap(~ series, nrow = 1)
+    if (dplyr::n_distinct(qlong$series) > 1) {
+      p <- p + facet_wrap(~ series, nrow = 1)
+    }
     ggplotly(p, tooltip = c("series","label","type","cycle","Q")) %>% toWebGL()
   })
   
+  
   # ── Q vs Volume ─────────────────────────────────────────────────────────────
+  # output$p_qv <- renderPlotly({
+  #   req(data_r(), length(input$cells), input$qv_layout)
+  #   yvar <- input$qv_y %||% "Q_discharge"
+  #   
+  #   d <- data_r()$ce %>%
+  #     mutate(cell_key = paste(series, label, sep = "||"),
+  #            vol_ml   = parse_vol_ml(label)) %>%
+  #     filter(cell_key %in% cells_sel(), cycle %in% cycles_sel(),
+  #            is.finite(vol_ml), is.finite(.data[[yvar]]))
+  #   req(nrow(d) > 0)
+  #   
+  #   p <- ggplot(d, aes(x = vol_ml, y = !!rlang::sym(yvar), color = label, shape = series)) +
+  #     geom_point()
+  #   
+  #   if (isTRUE(input$qv_smooth)) {
+  #     p <- p + geom_smooth(
+  #       aes(x = vol_ml, y = !!rlang::sym(yvar)),
+  #       method = "gam", formula = y ~ s(x, k = 5), se = FALSE, color = "grey30", inherit.aes = FALSE
+  #     )
+  #   }
+  #   
+  #   p <- p + scale_color_manual(values = data_r()$cols) +
+  #     labs(x = "Electrolyte volume [mL]", y = paste0(yvar, " [Ah]"),
+  #          color = "Cell", shape = "Series") +
+  #     theme_minimal()
+  #   
+  #   if (identical(input$qv_layout, "facet")) p <- p + facet_wrap(~ cycle)
+  #   ggplotly(p, tooltip = c("series", "label", "cycle", "vol_ml", yvar)) %>% toWebGL()
+  # })
   output$p_qv <- renderPlotly({
-    req(data_r(), length(input$cells), input$qv_layout)
+    req(length(data_sel$cells_sel()) > 0, input$qv_layout) 
+    # Determine which capacity to plot (discharge or charge)
     yvar <- input$qv_y %||% "Q_discharge"
-    
-    d <- data_r()$ce %>%
-      mutate(cell_key = paste(series, label, sep = "||"),
-             vol_ml   = parse_vol_ml(label)) %>%
-      filter(cell_key %in% cells_sel(), cycle %in% cycles_sel(),
-             is.finite(vol_ml), is.finite(.data[[yvar]]))
-    req(nrow(d) > 0)
-    
-    p <- ggplot(d, aes(x = vol_ml, y = !!rlang::sym(yvar), color = label, shape = series)) +
+    # Get cycle summary data for selection, then compute volume from label
+    d <- ce_by_cycle(series = data_sel$ce_data()$series %>% unique(),
+                     cells  = data_sel$cells_sel(),
+                     cycles = data_sel$cycles_sel())
+    d <- d %>%
+      mutate(vol_ml = parse_vol_ml(label)) %>%  # parse volume (mL) from label string
+      filter(is.finite(vol_ml), is.finite(.data[[yvar]]))
+    validate(need(nrow(d) > 0, "No data for current selection."))
+    # Plot Q vs volume
+    p <- ggplot(d, aes(x = vol_ml, y = .data[[yvar]], color = label, shape = series)) +
       geom_point()
-    
     if (isTRUE(input$qv_smooth)) {
-      p <- p + geom_smooth(
-        aes(x = vol_ml, y = !!rlang::sym(yvar)),
-        method = "gam", formula = y ~ s(x, k = 5), se = FALSE, color = "grey30", inherit.aes = FALSE
-      )
+      p <- p + geom_smooth(aes(x = vol_ml, y = .data[[yvar]]),
+                           method = "gam", formula = y ~ s(x, k = 5),
+                           se = FALSE, color = "grey30", inherit.aes = FALSE)
     }
-    
-    p <- p + scale_color_manual(values = data_r()$cols) +
+    p <- p + scale_color_manual(values = data_sel$cols()) +
       labs(x = "Electrolyte volume [mL]", y = paste0(yvar, " [Ah]"),
            color = "Cell", shape = "Series") +
       theme_minimal()
-    
-    if (identical(input$qv_layout, "facet")) p <- p + facet_wrap(~ cycle)
-    ggplotly(p, tooltip = c("series", "label", "cycle", "vol_ml", yvar)) %>% toWebGL()
+    if (identical(input$qv_layout, "facet")) {
+      p <- p + facet_wrap(~ cycle)
+    }
+    ggplotly(p, tooltip = c("series","label","cycle","vol_ml", yvar)) %>% toWebGL()
   })
+  
   
   # ── U–Q ────────────────────────────────────────────────────────────────────
+  # output$p_uq <- renderPlotly({
+  #   req(input$show_uq, data_r(), length(input$cells), input$uq_mode, input$uq_layout)
+  #   
+  #   d <- data_r()$uq %>%
+  #     mutate(cell_key = paste(series, label, sep = "||")) %>%
+  #     filter(cell_key %in% cells_sel(), cycle %in% cycles_sel())
+  #   
+  #   d_charge <- d %>%
+  #     filter(mode == "charge") %>%
+  #     transmute(series, label, cycle, mode = "charge", qx = ah_cyc_charge_0, u_v)
+  #   d_dis <- d %>%
+  #     filter(mode == "discharge") %>%
+  #     transmute(series, label, cycle, mode = "discharge", qx = ah_cyc_discharge_0, u_v)
+  #   
+  #   df <- switch(input$uq_mode %||% "both",
+  #                charge    = d_charge,
+  #                discharge = d_dis,
+  #                both      = bind_rows(d_charge, d_dis))
+  #   
+  #   df <- filter(df, is.finite(qx), is.finite(u_v))
+  #   req(nrow(df) > 0)
+  #   
+  #   max_pts <- if (isTRUE(input$uq_precision)) Inf else 30000
+  #   df <- thin_points(df, max_points = max_pts,
+  #                     group_cols = c("series","label","cycle","mode"),
+  #                     xcol = "qx")
+  #   
+  #   p <- ggplot(df, aes(x = qx, y = u_v, color = label, shape = series,
+  #                       text = paste0("Series: ", series,
+  #                                     "<br>Cell: ", label,
+  #                                     "<br>Cycle: ", cycle,
+  #                                     "<br>Mode: ", mode,
+  #                                     "<br>Q: ", signif(qx, 4), " Ah",
+  #                                     "<br>U: ", signif(u_v, 4), " V"))) +
+  #     geom_point(size = 0.6, alpha = 0.9) +
+  #     scale_color_manual(values = data_r()$cols) +
+  #     labs(x = "Q [Ah]", y = "Voltage [V]", color = "Cell", shape = "Series") +
+  #     theme_minimal()
+  #   
+  #   if (identical(input$uq_layout, "facet")) p <- p + facet_wrap(~ cycle)
+  #   pl <- ggplotly(p, tooltip = "text")
+  #   force_scattergl(pl) %>% toWebGL()
+  # })
   output$p_uq <- renderPlotly({
-    req(input$show_uq, data_r(), length(input$cells), input$uq_mode, input$uq_layout)
-    
-    d <- data_r()$uq %>%
-      mutate(cell_key = paste(series, label, sep = "||")) %>%
-      filter(cell_key %in% cells_sel(), cycle %in% cycles_sel())
-    
-    d_charge <- d %>%
+    req(input$show_uq, length(data_sel$cells_sel()) > 0, input$uq_mode, input$uq_layout)
+    # Load raw U–Q data for selected filters (all modes, then subset)
+    uq_all <- uq_data(series = data_sel$ce_data()$series %>% unique(),
+                      cells  = data_sel$cells_sel(),
+                      cycles = data_sel$cycles_sel())
+    # Split into charge and discharge subsets
+    uq_all <- uq_all %>% mutate(cell_key = paste(series, label, sep = "||"))
+    d_charge <- uq_all %>%
       filter(mode == "charge") %>%
       transmute(series, label, cycle, mode = "charge", qx = ah_cyc_charge_0, u_v)
-    d_dis <- d %>%
+    d_dis <- uq_all %>%
       filter(mode == "discharge") %>%
       transmute(series, label, cycle, mode = "discharge", qx = ah_cyc_discharge_0, u_v)
-    
+    # Combine according to selected U–Q mode
     df <- switch(input$uq_mode %||% "both",
-                 charge    = d_charge,
-                 discharge = d_dis,
-                 both      = bind_rows(d_charge, d_dis))
-    
-    df <- filter(df, is.finite(qx), is.finite(u_v))
-    req(nrow(df) > 0)
-    
-    max_pts <- if (isTRUE(input$uq_precision)) Inf else 30000
-    df <- thin_points(df, max_points = max_pts,
-                      group_cols = c("series","label","cycle","mode"),
-                      xcol = "qx")
-    
-    p <- ggplot(df, aes(x = qx, y = u_v, color = label, shape = series,
-                        text = paste0("Series: ", series,
-                                      "<br>Cell: ", label,
-                                      "<br>Cycle: ", cycle,
-                                      "<br>Mode: ", mode,
-                                      "<br>Q: ", signif(qx, 4), " Ah",
-                                      "<br>U: ", signif(u_v, 4), " V"))) +
+                 "charge"    = d_charge,
+                 "discharge" = d_dis,
+                 "both"      = dplyr::bind_rows(d_charge, d_dis))
+    df <- df %>% filter(is.finite(qx), is.finite(u_v))
+    validate(need(nrow(df) > 0, "No data for current selection."))
+    # Optionally thin points unless high precision is requested
+    df_plot <- if (isTRUE(input$uq_precision)) df else thin_points(df, max_points = 30000,
+                                                                   group_cols = c("series","label","cycle","mode"),
+                                                                   xcol = "qx")
+    # Plot U–Q scatter (using plotly directly for performance)
+    p <- ggplot(df_plot, aes(x = qx, y = u_v, color = label, shape = series,
+                             text = paste0("Series: ", series,
+                                           "<br>Cell: ", label,
+                                           "<br>Cycle: ", cycle,
+                                           "<br>Mode: ", mode,
+                                           "<br>Q: ", signif(qx, 4), " Ah",
+                                           "<br>U: ", signif(u_v, 4), " V"))) +
       geom_point(size = 0.6, alpha = 0.9) +
-      scale_color_manual(values = data_r()$cols) +
+      scale_color_manual(values = data_sel$cols()) +
       labs(x = "Q [Ah]", y = "Voltage [V]", color = "Cell", shape = "Series") +
       theme_minimal()
-    
-    if (identical(input$uq_layout, "facet")) p <- p + facet_wrap(~ cycle)
-    pl <- ggplotly(p, tooltip = "text")
-    force_scattergl(pl) %>% toWebGL()
+    if (identical(input$uq_layout, "facet")) {
+      p <- p + facet_wrap(~ cycle)
+    }
+    ggplotly(p, tooltip = "text") %>% force_scattergl() %>% toWebGL()
   })
   
+  
   # ── Table (performance) ────────────────────────────────────────────────────
+  # output$tbl_ce <- DT::renderDT({
+  #   req(data_r(), input$cells)
+  #   df <- data_r()$ce %>%
+  #     mutate(cell_key = paste(series, label, sep = "||")) %>%
+  #     filter(cell_key %in% cells_sel(), cycle %in% cycles_sel()) %>%
+  #     arrange(series, label, cycle) %>%
+  #     transmute(Series = series, Cell = label, Cycle = cycle,
+  #               Q_charge, Q_discharge, delta_Q_Ah, CE)
+  #   
+  #   DT::datatable(
+  #     df, extensions = "Buttons", rownames = FALSE, filter = "top",
+  #     options = list(dom = "Bfrtip", buttons = c("copy", "csv", "excel"),
+  #                    pageLength = 50, scrollX = TRUE),
+  #     class = "compact stripe"
+  #   ) |>
+  #     DT::formatRound(c("Q_charge", "Q_discharge", "delta_Q_Ah"), 3) |>
+  #     DT::formatPercentage("CE", 1)
+  # })
   output$tbl_ce <- DT::renderDT({
-    req(data_r(), input$cells)
-    df <- data_r()$ce %>%
-      mutate(cell_key = paste(series, label, sep = "||")) %>%
-      filter(cell_key %in% cells_sel(), cycle %in% cycles_sel()) %>%
-      arrange(series, label, cycle) %>%
+    req(length(data_sel$cells_sel()) > 0)
+    # Get cycle summary for selection and format as a table
+    df <- ce_by_cycle(series = data_sel$ce_data()$series %>% unique(),
+                      cells  = data_sel$cells_sel(),
+                      cycles = data_sel$cycles_sel())
+    df <- df %>% arrange(series, label, cycle) %>%
       transmute(Series = series, Cell = label, Cycle = cycle,
                 Q_charge, Q_discharge, delta_Q_Ah, CE)
-    
     DT::datatable(
       df, extensions = "Buttons", rownames = FALSE, filter = "top",
       options = list(dom = "Bfrtip", buttons = c("copy", "csv", "excel"),
                      pageLength = 50, scrollX = TRUE),
       class = "compact stripe"
-    ) |>
-      DT::formatRound(c("Q_charge", "Q_discharge", "delta_Q_Ah"), 3) |>
+    ) %>%
+      DT::formatRound(c("Q_charge", "Q_discharge", "delta_Q_Ah"), 3) %>%
       DT::formatPercentage("CE", 1)
   })
+  
   
   # ──────────────────────────────
   #        META WORKFLOW
